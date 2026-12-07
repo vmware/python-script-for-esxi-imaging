@@ -23,45 +23,22 @@ import hashlib
 import ipaddress
 import json
 import os
-import random
 import re
+import secrets
+import shlex
 import shutil
-import string
-import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 # Third-party imports.
 import maskpass
 import psutil
 
 # Local application imports.
-import constants
+from IsoUtility import mounted_iso, run_subprocess_cmd
 from LogUtility import logger
-
-
-def run_subprocess_cmd(cmd, description):
-    """
-    Executes a system command and returns the output.
-
-    Args:
-        cmd (str): The system command to execute.
-        description (str): A description of the command being executed.
-
-    Returns:
-        str: The output from the command execution.
-    """
-    try:
-        output = subprocess.run([cmd], shell=True, capture_output=True, text=True)
-        if output.returncode != 0:
-            logger.error(output.stderr)
-            logger.error(f"{description} command did not run successfully. Exiting...")
-            sys.exit()
-        else:
-            logger.info(f"{description} cmd ran successfully.")
-            return output.stdout
-    except subprocess.CalledProcessError as e:
-        logger.error("Error occurred:", e)
 
 
 def generate_encrypted_root_pwd():
@@ -90,30 +67,36 @@ def generate_encrypted_root_pwd():
 
     if esxi_root_pwd1 != esxi_root_pwd2:
         logger.error("Password does not match. Exiting...")
-        sys.exit()
+        sys.exit(1)
+    if any(character in esxi_root_pwd1 for character in "\r\n\0"):
+        logger.error(
+            "The password must fit on a single line and cannot contain a NUL character."
+        )
+        sys.exit(1)
 
     logger.debug("The password entered has been verified.")
     logger.info(
         "Generating an encrypted password for the ESXi root account using a SHA512-based password algorithm."
     )
-    cmd_output = run_subprocess_cmd(
-        f"openssl passwd -6 {esxi_root_pwd1}", "Generate an encrypted password"
+    return run_subprocess_cmd(
+        ["openssl", "passwd", "-6", "-stdin"],
+        "Generating an encrypted password",
+        input_text=esxi_root_pwd1 + "\n",
     )
-    return cmd_output
 
 
-def case_insensitive_search_and_replace(file_path, search_word, replace_word):
+def case_insensitive_search_and_replace(file_path, search_pattern, replace_word):
     """
-    Finds and replaces a word in a file, ignoring case.
+    Replaces matches for a regular expression in a file, ignoring case.
 
     Args:
         file_path (str): The path to the file.
-        search_word (str): The word to search for.
+        search_pattern (str): The regular expression to search for.
         replace_word (str): The word to replace the search word with.
     """
     with open(file_path, "r") as file:
         file_contents = file.read()
-        pattern = re.compile(re.escape(search_word), re.IGNORECASE)
+        pattern = re.compile(search_pattern, re.IGNORECASE)
         updated_contents = pattern.sub(replace_word, file_contents)
 
     with open(file_path, "w") as file:
@@ -159,7 +142,7 @@ def validate_mac(mac):
     mac_pattern = r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"
 
     # Check for MAC address pattern match.
-    return bool(re.match(mac_pattern, mac))
+    return bool(re.fullmatch(mac_pattern, mac))
 
 
 def validate_json(json_data):
@@ -291,7 +274,14 @@ def validate_disk_space(iso):
     return False
 
 
-def validate_iso_chksum(iso_file_name, chksum):
+def iso_checksum(iso_file_name, digest):
+    with open(iso_file_name, "rb") as iso_file:
+        for chunk in iter(lambda: iso_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_iso_chksum(iso_file_name, chksum, *, legacy_md5=False):
     """
     Verifies the checksum for the provided ISO image.
 
@@ -302,8 +292,14 @@ def validate_iso_chksum(iso_file_name, chksum):
     Returns:
         bool: True if the calculated checksum matches the provided checksum, False otherwise.
     """
-    calculated_chksum = hashlib.md5(open(iso_file_name, "rb").read()).hexdigest()
-    if calculated_chksum == chksum:
+    if legacy_md5:
+        logger.warning(
+            "isoMdSum checks for corruption only. Use isoSha256 for SHA-256 verification."
+        )
+        digest = hashlib.md5(usedforsecurity=False)
+    else:
+        digest = hashlib.sha256()
+    if iso_checksum(iso_file_name, digest) == chksum.lower():
         logger.info("The checksum has been matched, proceeding.")
         return True
     logger.error(f"Given checksum '{chksum}' did not match. Exiting...")
@@ -323,11 +319,11 @@ def build_custom_image(json_data, encrypted_root_pwd, iso_suffix=None):
         None
     """
     esxi_iso_file = (json_data["esxiIsoFileName"]).strip()
-    isochecksum = (json_data["isoMdSum"]).strip()
+    legacy_md5 = "isoSha256" not in json_data
+    checksum_key = "isoMdSum" if legacy_md5 else "isoSha256"
+    isochecksum = json_data[checksum_key].strip()
     dns_suffix_0 = json_data.get("dnsSuffix0")
     dns = json_data.get("dns", None)
-    mnt_folder = constants.ESXI_CDROM_MOUNT_DIR
-    esxi_root_pwd = encrypted_root_pwd
     esxi_eula = (json_data["AcceptEsxiLicenseAgreement"]).strip()
 
     # Validate the ESXi EULA value.
@@ -335,110 +331,160 @@ def build_custom_image(json_data, encrypted_root_pwd, iso_suffix=None):
         logger.error(
             "ESXi license not accepted. Please accept the ESXi license agreement by providing the option 'Yes' in the JSON file"
         )
-        sys.exit()
-    esxi_eula_value = "vmaccepteula"
+        sys.exit(1)
     # Validate the JSON.
     if not validate_json(json_data):
-        sys.exit()
+        sys.exit(1)
     # Check if base ESXi ISO file exists in the current directory.
     if not os.path.exists(esxi_iso_file):
         logger.error(
             f"The ISO file named '{esxi_iso_file}' does not exist in the '{os.getcwd()}' directory. Exiting..."
         )
-        sys.exit()
+        sys.exit(1)
     # Validate the disk space.
     if not validate_disk_space(esxi_iso_file):
-        sys.exit()
+        sys.exit(1)
     # Validate the checksum.
-    if not validate_iso_chksum(esxi_iso_file, isochecksum):
-        sys.exit()
+    if not validate_iso_chksum(esxi_iso_file, isochecksum, legacy_md5=legacy_md5):
+        sys.exit(1)
 
-    # Create random string and create folders.
-    RANDOM_STRING = "".join(random.choices(string.ascii_uppercase + string.digits, k=5))
-    temp_folder = os.path.join("./temp/", RANDOM_STRING)
-    if not os.path.exists(constants.LOG_PATH):
-        os.makedirs(constants.LOG_PATH)
-    if os.path.exists(mnt_folder):
-        os.rmdir(mnt_folder)
-    os.makedirs(mnt_folder)
-    os.makedirs(temp_folder)
+    with tempfile.TemporaryDirectory(prefix="esxi-image-", dir=".") as work_dir:
+        temp_folder = Path(work_dir).resolve() / "iso"
+        with mounted_iso(esxi_iso_file) as mount_dir:
+            shutil.copytree(mount_dir, temp_folder, symlinks=True)
 
-    # Mount the ISO file, copy the contents into the temp folder, and umount.
-    run_subprocess_cmd(f"mount -o loop {esxi_iso_file} {mnt_folder}", "Mounting ISO")
-    run_subprocess_cmd(f"cp -r {mnt_folder}/* {temp_folder}", "Copying the ISO")
-    run_subprocess_cmd(f"umount {mnt_folder}", "Unmounting ISO")
-    os.rmdir(mnt_folder)
+        write_kickstart(
+            temp_folder, json_data["hosts"], encrypted_root_pwd, dns, dns_suffix_0
+        )
 
-    # Update boot.cfg.
-    boot_config_file_path = os.path.join(temp_folder, "boot.cfg")
-    boot_config_file_path2 = os.path.join(temp_folder, "efi/boot/boot.cfg")
-    case_insensitive_search_and_replace(
-        boot_config_file_path,
-        "kernelopt=runweasel",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
+        iso_suffix = iso_suffix or time.strftime("%Y%m%d-%H%M")
+        if any(character in iso_suffix for character in "/\\\r\n\0"):
+            raise ValueError("The ISO suffix must be a single filename component.")
+        iso_file_name = Path(esxi_iso_file).with_suffix("")
+        iso_file_name = iso_file_name.with_name(
+            f"{iso_file_name.name}-{iso_suffix}.iso"
+        )
+        # Stage the output on the same filesystem before replacing the destination.
+        with tempfile.TemporaryDirectory(
+            prefix="esxi-output-", dir=iso_file_name.parent
+        ) as output_dir:
+            staged_iso = Path(output_dir).resolve() / "image.iso"
+            run_subprocess_cmd(
+                [
+                    "mkisofs",
+                    "-relaxed-filenames",
+                    "-quiet",
+                    "-J",
+                    "-R",
+                    "-o",
+                    str(staged_iso),
+                    "-b",
+                    "isolinux.bin",
+                    "-c",
+                    "boot.cat",
+                    "-no-emul-boot",
+                    "-boot-load-size",
+                    "4",
+                    "-boot-info-table",
+                    "-eltorito-alt-boot",
+                    "-e",
+                    "efiboot.img",
+                    "-no-emul-boot",
+                    str(temp_folder),
+                ],
+                "Creating ISO with the updated kickstart",
+            )
+            staged_iso.chmod(0o600)
+            sha256_checksum = iso_checksum(staged_iso, hashlib.sha256())
+            staged_iso.replace(iso_file_name)
+    logger.info(
+        "Created ESXi image '%s' with SHA-256 checksum %s",
+        iso_file_name,
+        sha256_checksum,
     )
-    case_insensitive_search_and_replace(
-        boot_config_file_path2,
-        "kernelopt=runweasel",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
+
+
+def write_kickstart(temp_folder, hosts, encrypted_root_pwd, dns, dns_suffix_0):
+    for relative_path in ("boot.cfg", "efi/boot/boot.cfg"):
+        boot_config = (temp_folder / relative_path).resolve(strict=True)
+        if not boot_config.is_relative_to(temp_folder) or not boot_config.is_file():
+            raise ValueError(
+                f"Invalid boot configuration in source ISO: {relative_path}"
+            )
+        case_insensitive_search_and_replace(
+            boot_config,
+            r"kernelopt=(?:cdromBoot runweasel|runweasel cdromBoot|runweasel)",
+            "kernelopt=runweasel ks=cdrom:/KS.CFG",
+        )
+
+    kickstart = temp_folder / "KS.CFG"
+    kickstart.unlink(missing_ok=True)
+    with kickstart.open("x") as ks_file:
+        ks_file.write("vmaccepteula\n")
+        ks_file.write(f"rootpw --iscrypted {encrypted_root_pwd.rstrip()}\n")
+        ks_file.write("%include /tmp/pre_script.cfg\n")
+        ks_file.write("reboot\n")
+        ks_file.write("\n%firstboot --interpreter=busybox\n")
+        with open("firstboot-scripts.txt") as firstboot:
+            shutil.copyfileobj(firstboot, ks_file)
+        ks_file.write("\n\n%pre --interpreter=busybox\n")
+        write_host_settings(ks_file, hosts, dns, dns_suffix_0)
+
+
+def write_pre_script_line(ks_file, line, *, use_matched_nic=False):
+    if any(character in line for character in "\r\n\0"):
+        raise ValueError("Kickstart settings must fit on a single line.")
+    quoted_line = shlex.quote(line)
+    if use_matched_nic:
+        ks_file.write(
+            f"""printf '%s --device=%s\\n' {quoted_line} "$nic_address" >> /tmp/pre_script.cfg\n"""
+        )
+    else:
+        ks_file.write(f"printf '%s\\n' {quoted_line} >> /tmp/pre_script.cfg\n")
+
+
+def write_host_settings(ks_file, hosts, dns, dns_suffix_0):
+    # Use a new salt for each image so it contains no raw MAC addresses and
+    # the same NIC has a different fingerprint in each generated image.
+    fingerprint_salt = secrets.token_hex(16)
+    mac_octet = "[[:xdigit:]][[:xdigit:]]"
+    mac_pattern = ":".join([mac_octet] * 6)
+    ks_file.write(
+        f"""\
+nic_addresses=$(esxcfg-nics -l | awk '$1 ~ /^vmnic[0-9]+$/ {{
+    for (i = 2; i <= NF; i++) {{
+        if ($i ~ /^{mac_pattern}$/) {{
+            print tolower($i)
+            break
+        }}
+    }}
+}}')
+find_nic_address() {{
+    for address in $nic_addresses; do
+        digest=$(printf '%s%s' '{fingerprint_salt}' "$address" | sha256sum)
+        if [ "${{digest%% *}}" = "$1" ]; then
+            printf '%s\\n' "$address"
+            return 0
+        fi
+    done
+    return 1
+}}
+"""
     )
-    case_insensitive_search_and_replace(
-        boot_config_file_path,
-        "kernelopt=cdromBoot runweasel",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
-    )
-    case_insensitive_search_and_replace(
-        boot_config_file_path2,
-        "kernelopt=cdromBoot runweasel",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
-    )
-    case_insensitive_search_and_replace(
-        boot_config_file_path,
-        "kernelopt=runweasel cdromBoot",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
-    )
-    case_insensitive_search_and_replace(
-        boot_config_file_path2,
-        "kernelopt=runweasel cdromBoot",
-        "kernelopt=runweasel ks=cdrom:/KS.CFG",
-    )
-    # Create KS.CFG.
-    temp_path = os.path.join(temp_folder, "KS.CFG")
-    ks_file = open(temp_path, "w+")
-    # Add primary info into the KS.CFG.
-    ks_file.write(f"{esxi_eula_value} \n")
-    ks_file.write(f"rootpw --iscrypted {esxi_root_pwd}")
-    ks_file.write("%include /tmp/pre_script.cfg\n")
-    ks_file.write("reboot \n")
-    # Add firstboot.
-    ks_file.write("\n%firstboot --interpreter=busybox\n")
-    # Add post installation commands.
-    file_path = "firstboot-scripts.txt"
-    with open(file_path, "r") as file:
-        file_contents = file.read()
-    for line in file_contents:
-        ks_file.write(line)
-    # Add network and install media info under pre-script for each host.
-    ks_file.write("\n\n%pre --interpreter=busybox \n")
-    for host in json_data["hosts"]:
-        server_mac_adress = (host["macAddress"]).lower()
+    for host in hosts:
+        server_mac_address = host["macAddress"].lower().replace("-", ":")
+        fingerprint = hashlib.sha256(
+            (fingerprint_salt + server_mac_address).encode("ascii")
+        ).hexdigest()
         clear_part = host.get("clearPart")
         install_disk = (host["installDisk"]).strip()
         mgmt_ipv4 = host["mgmtIpv4"]
         vlan = (host["mgmtVlanId"]).strip()
-        ks_file.write(f'if esxcfg-nics -l | grep -q "{server_mac_adress}"\n')
-        ks_file.write("then\n")
+        ks_file.write(f"if nic_address=$(find_nic_address '{fingerprint}'); then\n")
         if clear_part:
-            logger.debug(
-                f'The value provided for the clearPart is "{clear_part.strip()}" for the host with the MAC address {server_mac_adress}'
-            )
-            ks_file.write(
-                f"echo clearpart {clear_part.strip()} >> /tmp/pre_script.cfg\n"
-            )
+            write_pre_script_line(ks_file, f"clearpart {clear_part.strip()}")
         if mgmt_ipv4.lower() == "dhcp":
-            network_cmd = (
-                f"network --bootproto=dhcp --vlanid={vlan} --device={server_mac_adress}"
-            )
+            network_cmd = f"network --bootproto=dhcp --vlanid={vlan}"
         else:
             host_name = (host["hostName"]).strip()
             mgmt_net_mask = host["mgmtNetmask"]
@@ -446,15 +492,13 @@ def build_custom_image(json_data, encrypted_root_pwd, iso_suffix=None):
             mgmt_hostname = ".".join(
                 [host_name, dns_suffix_0] if dns_suffix_0 else [host_name]
             )
+            network_cmd = (
+                f"network --bootproto=static --ip={mgmt_ipv4} --netmask={mgmt_net_mask}"
+                f" --gateway={mgmt_gw} --vlanid={vlan} --hostname={mgmt_hostname}"
+            )
             if dns:
-                dns_string = ",".join(dns)
-                network_cmd = f"network --bootproto=static --ip={mgmt_ipv4} --netmask={mgmt_net_mask} --gateway={mgmt_gw} --vlanid={vlan} --hostname={mgmt_hostname} --device={server_mac_adress} --nameserver={dns_string.strip()}"
-            else:
-                network_cmd = f"network --bootproto=static --ip={mgmt_ipv4} --netmask={mgmt_net_mask} --gateway={mgmt_gw} --vlanid={vlan} --hostname={mgmt_hostname} --device={server_mac_adress}"
-        ks_file.write(f"echo {network_cmd} >> /tmp/pre_script.cfg \n")
-        logger.debug(
-            f'The value provided for the network is "{network_cmd}" for the host with the MAC address {server_mac_adress}'
-        )
+                network_cmd += f" --nameserver={','.join(dns)}"
+        write_pre_script_line(ks_file, network_cmd, use_matched_nic=True)
 
         allowed_install_disks = {"usb", "local"}
         if install_disk not in allowed_install_disks and not install_disk.startswith(
@@ -466,37 +510,10 @@ def build_custom_image(json_data, encrypted_root_pwd, iso_suffix=None):
             "usb": "--firstdisk=usb --overwritevmfs",
             "local": "--firstdisk=local --overwritevmfs",
         }
-        if install_disk in disk_commands:
-            ks_file.write(
-                f"echo install {disk_commands[install_disk]} >> /tmp/pre_script.cfg\n"
-            )
-            logger.debug(
-                f'The value provided for the install disk is "{install_disk}"({disk_commands[install_disk]}) for the host with the MAC address {server_mac_adress}'
-            )
-        else:
-            ks_file.write(f"echo install {install_disk} >> /tmp/pre_script.cfg\n")
-            logger.debug(
-                f'The value provided for the install disk is "{install_disk}" for the host with the MAC address {server_mac_adress}'
-            )
-        ks_file.write("fi\n")
-    ks_file.close()
-    # Create ISO with updated KS file and remove the temporary directory.
-    if iso_suffix:
-        iso_file_name = f'{esxi_iso_file.split(".iso")[0]}-{iso_suffix}.iso'
-    else:
-        iso_file_name = (
-            f'{esxi_iso_file.split(".iso")[0]}-{time.strftime("%Y%m%d-%H%M")}.iso'
+        write_pre_script_line(
+            ks_file, f"install {disk_commands.get(install_disk, install_disk)}"
         )
-    cmd = f"mkisofs -relaxed-filenames  -quiet  -J -R -o {iso_file_name} -b isolinux.bin -c boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table -eltorito-alt-boot -e efiboot.img -no-emul-boot {temp_folder}"
-    run_subprocess_cmd(cmd, "Create an ISO with the updated KS file")
-    md5_chksum = hashlib.md5(open(iso_file_name, "rb").read()).hexdigest()
-    # Delete the temporary directory and all of its contents.
-    shutil.rmtree(temp_folder)
-    shutil.rmtree("./temp")
-    logger.debug(f"Temp directory '{temp_folder}' and './temp' have been deleted.")
-    logger.info(
-        f"The ESXi image '{iso_file_name}' has been created with the installation script.Its MD5 checksum is :{md5_chksum}"
-    )
+        ks_file.write("fi\n")
 
 
 if __name__ == "__main__":

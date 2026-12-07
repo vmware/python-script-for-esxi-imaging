@@ -20,37 +20,11 @@ Example:
 
 # Standard library imports.
 import argparse
-import os
-import subprocess
-import sys
+from pathlib import Path
 
 # Local application imports.
-import constants
+from IsoUtility import mounted_iso
 from LogUtility import logger
-
-
-def run_subprocess_cmd(cmd, description):
-    """
-    Executes a system command and returns the output.
-
-    Args:
-        cmd (str): The system command to execute.
-        description (str): A description of the command being executed.
-
-    Returns:
-        str: The output from the command execution.
-    """
-    try:
-        output = subprocess.run([cmd], shell=True, capture_output=True, text=True)
-        if output.returncode != 0:
-            logger.error(output.stderr)
-            logger.error(f"{description} cmd did not run successfully, exiting...")
-            sys.exit()
-        else:
-            logger.info(f"{description} cmd ran successfully")
-            return output.stdout
-    except subprocess.CalledProcessError as e:
-        logger.error("Error occurred:", e)
 
 
 def display_ks_file(iso_file):
@@ -58,27 +32,20 @@ def display_ks_file(iso_file):
     Displays the kickstart file content of the specified ESXi ISO.
 
     Args:
-        iso_path (str): The path to the ESXi ISO file.
+        iso_file (str): The path to the ESXi ISO file.
 
     Returns:
         None
     """
-    mnt_folder = constants.ESXI_CDROM_MOUNT_DIR
-    if os.path.exists(mnt_folder):
-        os.rmdir(mnt_folder)
-    os.makedirs(mnt_folder)
-    # Mount the ISO file, display the content, and umount.
-    run_subprocess_cmd(f"mount -o loop {iso_file} {mnt_folder}", "Mounting ISO")
-    KS_file = f"{mnt_folder}/KS.CFG"
-    if os.path.exists(KS_file):
-        with open(KS_file, "r") as file_handle:
-            logger.info(
-                f"===========================START OF KS FILE=======================================\n {file_handle.read()}\n===========================END OF KS FILE======================================="
-            )
-    else:
-        logger.error("The KS.CFG file was not found in the provided ISO file.")
-    run_subprocess_cmd(f"umount {mnt_folder}", "Unmounting ISO")
-    os.rmdir(mnt_folder)
+    with mounted_iso(iso_file) as mount_dir:
+        mount_root = Path(mount_dir).resolve()
+        kickstart = (mount_root / "KS.CFG").resolve()
+        if not kickstart.is_relative_to(mount_root) or not kickstart.is_file():
+            logger.error("The ISO does not contain a regular KS.CFG file.")
+            return
+        print(
+            f"=== START OF KS FILE ===\n{kickstart.read_text()}\n=== END OF KS FILE ==="
+        )
 
 
 if __name__ == "__main__":

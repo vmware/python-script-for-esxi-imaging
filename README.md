@@ -91,12 +91,17 @@ for more details.
    during previous step.
 
 4. Modify the [`re-image-hosts.json`][sample-json] file to update details like the ISO file name,
-   MD5 checksum, network configuration, and installation disk.
+   SHA-256 checksum, network configuration, and installation disk.
+
+   Set `isoSha256` to the SHA-256 checksum published by your ISO provider. Existing configurations
+   can still use `isoMdSum` to detect accidental corruption. When both fields are present, the script
+   verifies SHA-256. The script logs the SHA-256 checksum of the generated image and sets its file
+   permissions to owner read and write because the image contains a password hash.
 
    | Information                  | Required or Optional   | Comments                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
    | ---------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
    | `esxiIsoFileName`            | Required               | Specifies the filename of the ESXi installer image. Must available in the directory where the script is run.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-   | `isoMdSum`                   | Required               | Specifies the MD5 checksum of the ESXI installer image.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+   | `isoSha256`                  | Required unless `isoMdSum` is set | Specifies the SHA-256 checksum of the ESXi installer image. `isoMdSum` is supported for compatibility with existing configurations. |
    | `AcceptEsxiLicenseAgreement` | Required               | Specify option `Yes` to accept the ESXi license agreement. By using the automation, you are accepting EULA for the ESXi                                                                                                                                                                                                                                                                                                                                                                                                                                              |
    | `dns`                        | Required for Static IP | Specifies the DNS servers for the ESXi host. Accepts up to two entries.<br/><br/>Example:<br/><br/> 1. `"dns": ["172.16.11.4","172.16.11.5"]`<br/> 2. `"dns": ["172.16.11.4"]`                                                                                                                                                                                                                                                                                                                                                                                        |
    | `dnsSuffix0`                  | Required for Static IP | Specifies the DNS suffix for the ESXi host.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -138,6 +143,9 @@ for more details.
     successful validation. If the optional parameter `-s` or `--suffix` is specified in the command
     line, the given value will be appended to the output ISO file instead of the timestamp.
 
+    The kickstart stores salted SHA-256 fingerprints of the configured MAC addresses. During
+    installation, the script matches those fingerprints against the host's detected NICs.
+
     You can use this ISO installer image for regular boot or UEFI boot.
 
     You can use the [remote management applications][docs-esxi-install-remote-management-applications]
@@ -155,18 +163,15 @@ for more details.
 
   Ensure that proper MAC address is specified.
 
-- If you encounter an error like:
+- If the script reports that `mkisofs` is missing, install the `cdrkit` package and try again.
 
   ```console
-  mkisofs: command not found
-  ERROR Create an ISO with the updated KS file command did not run successfully. Exiting...
+  ERROR Creating ISO with the updated kickstart failed: [Errno 2] No such file or directory: 'mkisofs'
   ```
-
-  Ensure that `mkisofs` is available. If not, install the `cdrkit` package and try again.
 
 - After the installation is complete, if the firstboot scripts are not run, please refer to
   `/var/log/kickstart.log`.
-- To view the kickstart file's content in the generated ISO file, run the following command
+- To print the kickstart file to your terminal, run the following command:
 
   ```console
   python display-ks-content.py -i <your_generated_iso_file>
